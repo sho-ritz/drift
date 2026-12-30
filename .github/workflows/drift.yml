@@ -7,6 +7,17 @@ on:
   pull_request:
 
 jobs:
+  # GitHub ホストのランナーを開始できるかの早期警告 (pick-runner.yml 参照)。
+  # public repo のため label は常にホストで、self-hosted へは切り替えない。
+  # spec-links は needs で gate しない (直列にしても遅延が増えるだけで、
+  # probe/pick が落ちても spec-links が skip されないようにするため)。
+  runner:
+    uses: ./.github/workflows/pick-runner.yml
+    permissions:
+      contents: read
+    with:
+      hosted: ubuntu-latest
+
   spec-links:
     runs-on: ubuntu-latest
     steps:
