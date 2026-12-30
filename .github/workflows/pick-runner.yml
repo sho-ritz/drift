@@ -1,25 +1,58 @@
 name: pick runner
 
-# 由来: bondly-llc/bondly-infra の .github/workflows/pick-runner.yml から適応。
+# 由来: bondly-llc/bondly-infra の .github/workflows/pick-runner.yml から適応
+# (bondly-infra PR #110 / sho-ritz-dev/homelab PR #30 の Blacksmith 対応も取り込んだ)。
 # (personal repo からは private repo の reusable workflow を呼べないため、コピーして置いている)
 #
-# **GitHub ホストのランナーを開始できるかを早めに検知して警告する。**
+# **使えるランナーを順に試し、動くものを label として返す。ただし self-hosted は候補に入れない。**
 # 元の実装は「開始できなければ self-hosted へ自動で切り替える」ものだが、
 # drift は PUBLIC repo なので、その部分は意図的に外している。
+#
+# ## 優先順位
+#
+# 1. **リポジトリ変数 `CI_RUNS_ON`** (手動の上書き。JSON 配列の文字列。
+#    全要素が ubuntu-/windows-/macos-/blacksmith- で始まる場合だけ受け入れる)
+# 2. **Blacksmith** (`BLACKSMITH_RUNS_ON` が `blacksmith-` で始まり、probe が開始できたときだけ)
+# 3. **GitHub ホスト** (input `hosted`。既定は `ubuntu-latest`)
+#
+# self-hosted は候補に無い (下の「self-hosted へ切り替えない理由」)。
 #
 # ## self-hosted へ切り替えない理由
 #
 # public repo では fork からの PR が任意のコードを CI 上で実行できる。
 # self-hosted ランナーに載せると、そのコードが自前のサーバー上で動き、
 # サーバー内の秘密情報や他 repo の作業領域、ネットワークに触れられてしまう。
-# そのため **label は常に GitHub ホストのランナー** を返し、
+# そのため **label は常に Blacksmith か GitHub ホストのランナー** を返し、
 # 判定 job (pick) 自体もホスト側で動かす。手動上書き (vars.CI_RUNS_ON) も
-# ホスト以外を指していれば無視する (安全弁)。
+# それ以外 (self-hosted や self-hosted に付けた独自ラベル) を指していれば
+# 警告して無視する (安全弁, fallback=override-rejected)。
 #
 # ## 判定方法
 #
-# ホスト側で一瞬で終わるジョブ (probe) を流し、**開始できたかどうか**だけを見る。
-# 開始できない/5 分以内に終わらなければ started が空になり、pick が警告を出す。
+# Blacksmith とホスト側で一瞬で終わるジョブ (probe) を同時に流し、**開始できたかどうか**だけを見る。
+# 開始できない/5 分以内に終わらなければ started が空になる。
+#
+# ## Blacksmith のゲート
+#
+# **sho-ritz-dev には Blacksmith アプリが未導入。** 導入されていない org で
+# Blacksmith のラベルに probe を投げると、受け取るランナーがいないため
+# ジョブがキューで待たされ続ける。`timeout-minutes` は実行が始まってから効くので
+# キュー待ちは打ち切られず、pick (と workflow 全体) も一緒に止まる。
+# そのため既定のラベルは持たず、`BLACKSMITH_RUNS_ON` が `blacksmith-` で始まるときだけ
+# probe を流す。空・`off`・それ以外の値では skip し、GitHub ホストを使う。
+#
+# 有効化の手順:
+#
+# 1. Blacksmith の GitHub アプリを sho-ritz-dev に導入し、このリポジトリをカバーさせる
+# 2. `gh variable set BLACKSMITH_RUNS_ON --body blacksmith-4vcpu-ubuntu-2404 -R sho-ritz-dev/drift`
+# 3. Actions の画面から workflow_dispatch で pick runner を流し、pick の Summary / log で
+#    `fallback=blacksmith` を確かめる
+#
+# **注意 (queue 滞留): 有効化したあとでも、アプリがこのリポジトリをカバーしていない・
+# Blacksmith 側が止まっている等で probe-blacksmith がキューに滞留することがある。**
+# その間 pick も待たされる (呼び出し元の既存 job は gate していないので止まらない)。
+# その場合は `gh variable delete BLACKSMITH_RUNS_ON -R sho-ritz-dev/drift`
+# (または `--body off` で上書き) で probe を止めるか、`CI_RUNS_ON` の上書きで回避する。
 #
 # ## tradeoff
 #
@@ -28,7 +61,8 @@ name: pick runner
 #   これは導入前と同じ状態で、悪化はしない。
 # - probe が timeout / 失敗し、pick は動けた場合 (混雑・部分障害など) には
 #   ::warning:: と job summary で早期に気づける。
-# - pick job は常に成功で終わらせる。CI を余計に赤くしないため。
+# - probe は continue-on-error なので、落ちても workflow 全体は失敗にしない。
+#   pick job は常に成功で終わらせる。CI を余計に赤くしないため。
 #
 # ## 使い方
 #
@@ -38,29 +72,52 @@ name: pick runner
 #     uses: ./.github/workflows/pick-runner.yml
 # ```
 #
-# label は常にホストなので、本体 job を needs で直列に gate する必要はない
-# (gate すると遅延が増えるだけ)。drift.yml では並行に流している。
+# 本体 job を needs で直列に gate する必要はない (gate すると遅延が増えるだけで、
+# Blacksmith probe の queue 滞留に本体まで巻き込まれる)。drift.yml では並行に流している。
 
 on:
   workflow_call:
     inputs:
       hosted:
-        description: "使う GitHub ホストのランナー (既存 CI に合わせて ubuntu-latest)"
+        description: "Blacksmith が使えないときに使う GitHub ホストのランナー (既存 CI に合わせて ubuntu-latest)"
         required: false
         default: "ubuntu-latest"
         type: string
     outputs:
       label:
-        description: "runs-on にそのまま渡せる JSON 配列の文字列 (常に GitHub ホスト)"
+        description: "runs-on にそのまま渡せる JSON 配列の文字列 (Blacksmith か GitHub ホスト。self-hosted は返さない)"
         value: ${{ jobs.pick.outputs.label }}
       fallback:
-        description: "false=ホスト正常 / unavailable=ホストを開始できなかった / override=CI_RUNS_ON に従った / override-rejected=CI_RUNS_ON を安全のため無視した"
+        description: "blacksmith=Blacksmith / false=ホスト正常 / unavailable=ホストを開始できなかった / override=CI_RUNS_ON に従った / override-rejected=CI_RUNS_ON を安全のため無視した"
         value: ${{ jobs.pick.outputs.fallback }}
+  # 手動で probe と判定を確かめるため。inputs は workflow_call と揃える
+  workflow_dispatch:
+    inputs:
+      hosted:
+        description: "Blacksmith が使えないときに使う GitHub ホストのランナー (既存 CI に合わせて ubuntu-latest)"
+        required: false
+        default: "ubuntu-latest"
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  # Blacksmith で最小のジョブを 1 つ流す。**開始できたかだけを見る。**
+  # BLACKSMITH_RUNS_ON が blacksmith- で始まるときだけ流す (未導入 org での queue 滞留を避けるゲート)
+  probe-blacksmith:
+    name: probe blacksmith runner
+    if: startsWith(vars.BLACKSMITH_RUNS_ON, 'blacksmith-')
+    runs-on: ${{ vars.BLACKSMITH_RUNS_ON }}
+    timeout-minutes: 5
+    # 落ちても・開始できなくてもワークフロー全体を失敗させない
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
   # ホスト側で最小のジョブを 1 つ流す。**開始できたかだけを見る。**
   # 5 分で切るのは、混雑して待たされている場合も検知したいため。
   probe:
@@ -77,8 +134,8 @@ jobs:
 
   pick:
     name: pick
-    # probe が落ちても・開始できなくても必ず動かす
-    needs: probe
+    # probe が落ちても・開始できなくても・skip されても必ず動かす
+    needs: [probe-blacksmith, probe]
     if: always()
     # **public repo なので判定もホスト側。self-hosted には絶対に載せない。**
     runs-on: ${{ inputs.hosted }}
@@ -90,20 +147,24 @@ jobs:
       - id: pick
         env:
           # 手動の上書き。JSON 配列の文字列 (例: '["ubuntu-24.04"]')。
-          # GitHub ホストのラベル以外が含まれていれば無視する
+          # GitHub ホスト / Blacksmith のラベル以外が含まれていれば無視する
           OVERRIDE: ${{ vars.CI_RUNS_ON }}
+          BLACKSMITH: ${{ vars.BLACKSMITH_RUNS_ON }}
+          BLACKSMITH_STARTED: ${{ needs.probe-blacksmith.outputs.started }}
           STARTED: ${{ needs.probe.outputs.started }}
           HOSTED: ${{ inputs.hosted }}
         run: |
           set -eu
           hosted_label=$(jq -cn --arg h "$HOSTED" '[$h]')
 
+          # 1. 手動の上書き
           if [ -n "${OVERRIDE:-}" ]; then
-            # JSON 配列で、全要素が GitHub ホストのラベル (ubuntu-/windows-/macos-) の場合だけ受け入れる。
-            # "self-hosted" はもちろん、self-hosted ランナーに付けた独自ラベル (例: hetzner) も弾く
+            # JSON 配列で、全要素が GitHub ホスト (ubuntu-/windows-/macos-) か Blacksmith (blacksmith-) の
+            # ラベルの場合だけ受け入れる。"self-hosted" はもちろん、self-hosted ランナーに付けた
+            # 独自ラベル (例: hetzner) も弾く
             if echo "$OVERRIDE" | jq -e '
                 type == "array" and length > 0 and
-                all(.[]; type == "string" and (ascii_downcase != "self-hosted") and test("^(ubuntu|windows|macos)-"))
+                all(.[]; type == "string" and (ascii_downcase != "self-hosted") and test("^(ubuntu|windows|macos|blacksmith)-"))
               ' > /dev/null 2>&1; then
               echo "label=$(echo "$OVERRIDE" | jq -c .)" >> "$GITHUB_OUTPUT"
               echo "fallback=override" >> "$GITHUB_OUTPUT"
@@ -112,12 +173,29 @@ jobs:
             fi
             echo "label=$hosted_label" >> "$GITHUB_OUTPUT"
             echo "fallback=override-rejected" >> "$GITHUB_OUTPUT"
-            msg="CI_RUNS_ON ($OVERRIDE) は GitHub ホスト以外 (self-hosted 等) を含むか不正な値のため無視し、$HOSTED を使う。public repo のため self-hosted へは切り替えない (fork PR の任意コード実行防止)"
+            msg="CI_RUNS_ON ($OVERRIDE) は GitHub ホスト / Blacksmith 以外 (self-hosted 等) を含むか不正な値のため無視し、$HOSTED を使う。public repo のため self-hosted へは切り替えない (fork PR の任意コード実行防止)"
             echo "::warning::$msg"
             echo "### ⚠️ pick runner: $msg" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
+          # 2. Blacksmith (ゲートを通って probe が開始できたときだけ)
+          if [ "${BLACKSMITH_STARTED:-}" = "true" ]; then
+            case "${BLACKSMITH:-}" in
+              blacksmith-*)
+                echo "label=$(jq -cn --arg b "$BLACKSMITH" '[$b]')" >> "$GITHUB_OUTPUT"
+                echo "fallback=blacksmith" >> "$GITHUB_OUTPUT"
+                echo "Blacksmith のランナーを使う: $BLACKSMITH"
+                echo "### pick runner: Blacksmith ($BLACKSMITH) を使う" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+            esac
+          fi
+          if [ -n "${BLACKSMITH:-}" ] && [ "${BLACKSMITH_STARTED:-}" != "true" ]; then
+            echo "Blacksmith ($BLACKSMITH) は使わない (未設定/off/不正ラベル、または probe が開始できなかった)。GitHub ホストを試す"
+          fi
+
+          # 3. GitHub ホスト
           echo "label=$hosted_label" >> "$GITHUB_OUTPUT"
 
           if [ "${STARTED:-}" = "true" ]; then
