@@ -13,7 +13,10 @@ jobs:
   # probe/pick が落ちても spec-links が skip されないようにするため)。
   runner:
     uses: ./.github/workflows/pick-runner.yml
+    # actions: write は pick-runner が probe-runner.yml を dispatch / cancel するのに使う。
+    # reusable workflow の権限は呼び出し側を超えられないので、ここで渡す
     permissions:
+      actions: write
       contents: read
     with:
       hosted: ubuntu-latest

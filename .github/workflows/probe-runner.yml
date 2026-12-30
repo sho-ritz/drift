@@ -1,0 +1,79 @@
+name: probe runner
+# pick-runner が dispatch した run を probe-id で見つけられるように一意にする
+run-name: probe runner ${{ inputs.probe-id }}
+
+# **pick-runner.yml から workflow_dispatch で起動される probe 専用のワークフロー。**
+# 人が直接流す必要はない（流しても echo するだけで害はない）。
+#
+# 指定されたランナーで一瞬で終わるジョブを流すだけ。pick-runner の pick job が
+# この run のジョブの状態を API で見て「開始できたか」を判定し、判定がついた時点で
+# 終わっていなければ run ごと cancel する。
+#
+# ## なぜ pick-runner と別のワークフローなのか
+#
+# 以前は probe を pick-runner（reusable workflow）の中の job として流していた。
+# reusable workflow を呼ぶ側の job は、中の job が全部終わるまで完了しない。
+# Blacksmith の probe がキューに滞留すると（`timeout-minutes` は開始後にしか効かない）、
+# pick が判定を済ませても呼び出し側の本体 job は待たされ続けた（2026-12-30 に観測）。
+# GitHub の REST API には job 単位の cancel が無く（run 単位の cancel しか無い）、
+# 同じ run の中に残った probe だけを止める手段も無い。
+# そこで probe を別の run に切り出し、不要になったら run ごと cancel する。
+#
+# ## 安全弁
+#
+# 任意のラベルを渡せると self-hosted に job を載せられてしまうので、ここでも
+# ラベルの接頭辞を検証する（pick 側でも dispatch 前に検証している）。
+# - blacksmith: `blacksmith-` で始まるときだけ流す
+# - hosted: `ubuntu-` / `windows-` / `macos-` / `blacksmith-` で始まるときだけ流す
+# それ以外（空・self-hosted 系のラベル）は skip する。skip は pick 側で「使えない」と判定される。
+# （`startsWith` は大文字小文字を区別しない。ラベルの照合も区別しないので揃っている）
+
+on:
+  workflow_dispatch:
+    inputs:
+      blacksmith:
+        description: "probe する Blacksmith のラベル（空なら Blacksmith の probe は流さない）"
+        required: false
+        default: ""
+        type: string
+      hosted:
+        description: "probe する GitHub ホストのラベル"
+        required: false
+        default: "ubuntu-latest"
+        type: string
+      probe-id:
+        description: "pick-runner がこの run を見つけるための ID（run-name に入る）"
+        required: false
+        default: "manual"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # **job の name は pick-runner 側の判定で使うので変えないこと**
+  probe-blacksmith:
+    name: probe blacksmith runner
+    if: startsWith(inputs.blacksmith, 'blacksmith-')
+    runs-on: ${{ inputs.blacksmith }}
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      # inputs を run に直接埋め込まない（スクリプト注入を避ける）
+      - env:
+          LABEL: ${{ inputs.blacksmith }}
+        run: echo "started on $LABEL"
+
+  probe:
+    name: probe hosted runner
+    if: >-
+      startsWith(inputs.hosted, 'ubuntu-') || startsWith(inputs.hosted, 'windows-') ||
+      startsWith(inputs.hosted, 'macos-') || startsWith(inputs.hosted, 'blacksmith-')
+    runs-on: ${{ inputs.hosted }}
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      # inputs を run に直接埋め込まない（スクリプト注入を避ける）
+      - env:
+          LABEL: ${{ inputs.hosted }}
+        run: echo "started on $LABEL"
